@@ -1,6 +1,7 @@
-"""Core logic for renaming Path of Exile 2 build planner files.
+"""Core logic for organising Path of Exile 2 build planner files.
 
-A downloaded ``.build`` file is JSON. Its ``name`` field looks like::
+A downloaded ``.build`` file is JSON. Its ``name`` field is what the game's
+Build Planner list shows, and it looks like::
 
     "Act 1 {1} - [1.0] Ky's Poison Blade Vort"
 
@@ -9,13 +10,16 @@ characters, so the package title is usually incomplete. Every section of one
 package shares the same ``link`` (the build guide URL), so files are grouped
 by link and the package name is pieced together from the whole group.
 
-The new file name is ``<package> - <section>.build``. Originals are moved into
-an "Old Files" folder next to the renamed copies, so nothing is lost.
+Each file is given the name ``<package> - <NN> <section>``, both as its file
+name and as the ``name`` inside it, so the in-game list groups each package
+together with its sections in order. Originals are moved into an "Old Files"
+folder, so nothing is lost.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections import Counter
@@ -26,12 +30,15 @@ from pathlib import Path
 BUILD_EXT = ".build"
 OLD_FILES_DIR = "Old Files"
 LOG_FILE = "rename log.txt"
-# Exported files cut the "name" field off at this many characters.
+# Downloaded files have their "name" field cut off at this many characters.
 NAME_FIELD_LIMIT = 40
 
 _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ORDER_MARK = re.compile(r"\s*\{(\d+)\}")
 _VERSIONED = re.compile(r"^(?P<section>.*?) - \[(?P<version>[^\]]*)(?:\](?P<rest>.*))?$", re.S)
+_VERSION_TAG = re.compile(r" - \[[\d.]*")
+# A name this tool wrote: "<package> - <NN> <section>"
+_ORGANISED = re.compile(r"^(?P<pkg>.+) - (?P<num>\d{2,3}) (?P<section>.+)$", re.S)
 _TRAILING_JUNK = " ,;:-–—([{&+/"
 
 
@@ -40,7 +47,7 @@ class BuildFile:
     """One ``.build`` file and what its contents say about it."""
 
     path: Path
-    raw_name: str
+    raw_name: str  # the "name" field: what the game shows
     link: str
     author: str
     section: str
@@ -49,22 +56,28 @@ class BuildFile:
     order_hint: int | None  # the {N} marker some guides put after the section
     passives: int
     skills: int
+    mtime_ns: int
+    organised_package: str | None = None  # set when this tool already named the file
+    organised_number: int | None = None
 
     @property
     def stem(self) -> str:
         return self.path.name[: -len(BUILD_EXT)]
 
     @property
-    def progression_key(self) -> tuple:
-        # Passive point count grows as a build progresses, so it is a fair
-        # guide to the order of sections in a package.
+    def order_key(self) -> tuple:
+        # Files this tool already numbered keep their number. Others go after
+        # them in the order they were saved: a guide's files are written one
+        # after another in the guide's own order when it is downloaded.
+        if self.organised_number is not None:
+            return (0, self.organised_number, self.mtime_ns, self.section.lower())
         hint = self.order_hint if self.order_hint is not None else 10_000
-        return (self.passives, hint, self.skills, self.section.lower())
+        return (1, self.mtime_ns, hint, self.passives, self.section.lower())
 
 
 @dataclass
 class Package:
-    """All the files that come from one build guide."""
+    """All the files that come from one build guide, in order."""
 
     key: str
     files: list[BuildFile]
@@ -78,9 +91,15 @@ class Package:
 class PlannedFile:
     build: BuildFile
     package: Package
-    new_name: str  # full file name, including .build
-    action: str  # "rename" or "keep"
-    reason: str
+    number: int
+    section: str
+    display_name: str  # the new in-game name, which is also the new file name
+    action: str  # "update" or "keep"
+    changes: str  # what will change, for showing to the user
+
+    @property
+    def new_name(self) -> str:
+        return self.display_name + BUILD_EXT
 
 
 @dataclass
@@ -113,8 +132,18 @@ def clean_section(section: str) -> str:
     return section or "Build"
 
 
+def parse_organised(raw: str) -> tuple[str, int, str] | None:
+    """Split a name this tool wrote into (package, number, section)."""
+    if _VERSION_TAG.search(raw):
+        return None
+    match = _ORGANISED.match(raw.strip())
+    if not match:
+        return None
+    return match.group("pkg").strip(), int(match.group("num")), match.group("section").strip()
+
+
 def parse_name(raw: str) -> tuple[str, str, bool, int | None]:
-    """Split a ``name`` field into (section, title fragment, complete, order hint)."""
+    """Split a downloaded ``name`` into (section, title fragment, complete, order hint)."""
     truncated = len(raw) >= NAME_FIELD_LIMIT
     match = _VERSIONED.match(raw)
     if match:
@@ -142,7 +171,13 @@ def read_build(path: Path) -> BuildFile:
     if not isinstance(data, dict):
         raise ValueError("not a build planner file")
     raw = str(data.get("name") or "")
-    section, fragment, complete, hint = parse_name(raw)
+    organised = parse_organised(raw)
+    if organised:
+        pkg, number, section = organised
+        fragment, complete, hint = "", True, None
+    else:
+        pkg = number = None
+        section, fragment, complete, hint = parse_name(raw)
     return BuildFile(
         path=path,
         raw_name=raw,
@@ -154,6 +189,9 @@ def read_build(path: Path) -> BuildFile:
         order_hint=hint,
         passives=len(data.get("passives") or []),
         skills=len(data.get("skills") or []),
+        mtime_ns=path.stat().st_mtime_ns,
+        organised_package=pkg,
+        organised_number=number,
     )
 
 
@@ -204,8 +242,8 @@ def tidy_fragment(fragment: str, complete: bool, slug_words: list[str]) -> str:
     return text
 
 
-def _organised_prefix(build: BuildFile) -> str | None:
-    """If the file is already named ``<package> - <section>``, return the package."""
+def _named_by_hand(build: BuildFile) -> str | None:
+    """If the file name reads ``<package> - <section>``, return the package."""
     stem = build.stem
     if stem.strip() == sanitize_filename(build.raw_name):
         return None
@@ -217,16 +255,22 @@ def _organised_prefix(build: BuildFile) -> str | None:
 
 
 def guess_package_name(files: list[BuildFile]) -> str:
-    # 1. A name already chosen in an earlier run (or by hand) wins.
-    chosen = Counter(p for p in (_organised_prefix(f) for f in files) if p)
+    # 1. A name this tool already wrote into the files.
+    chosen = Counter(f.organised_package for f in files if f.organised_package)
     if chosen:
         return chosen.most_common(1)[0][0]
 
-    # 2. The longest surviving piece of the title holds the most of it.
+    # 2. A name already given to the files themselves (by hand or by an
+    #    earlier version of this tool).
+    chosen = Counter(p for p in (_named_by_hand(f) for f in files) if p)
+    if chosen:
+        return chosen.most_common(1)[0][0]
+
+    # 3. The longest surviving piece of the title holds the most of it.
     best = max(files, key=lambda f: len(f.fragment.strip()))
     fragment = best.fragment.strip()
     if fragment:
-        # 3. A file name that carries on past the cut (e.g. renamed by hand).
+        # A file name that carries on past the cut (e.g. renamed by hand).
         for f in files:
             if f.stem.startswith(fragment) and len(f.stem) > len(fragment):
                 return sanitize_filename(fragment + f.stem[len(fragment):].split(" - ", 1)[0])
@@ -256,17 +300,10 @@ def group_packages(builds: list[BuildFile]) -> list[Package]:
         groups.setdefault(key, []).append(b)
     packages = []
     for key, files in groups.items():
-        files.sort(key=lambda f: f.progression_key)
+        files.sort(key=lambda f: f.order_key)
         name = guess_package_name(files)
         packages.append(
-            Package(
-                key=key,
-                files=files,
-                guessed_name=name,
-                name=name,
-                author=files[0].author,
-                link=files[0].link,
-            )
+            Package(key=key, files=files, guessed_name=name, name=name, author=files[0].author, link=files[0].link)
         )
     packages.sort(key=lambda p: p.name.lower())
     return packages
@@ -280,53 +317,43 @@ def _with_counter(stem: str, n: int) -> str:
     return stem if n == 1 else f"{stem} ({n})"
 
 
-def plan_renames(
-    packages: list[Package],
-    number_sections: bool = False,
-    rename_organised: bool = False,
-    file_overrides: dict[str, str] | None = None,
-) -> list[PlannedFile]:
-    """Work out the new name for every file, without touching anything.
+def plan_renames(packages: list[Package], section_overrides: dict[str, str] | None = None) -> list[PlannedFile]:
+    """Work out every file's new name, without touching anything.
 
-    ``file_overrides`` maps a current file name to a new name (without
-    ``.build``) that the user typed in.
+    Files are numbered in the order each package lists them.
+    ``section_overrides`` maps a current file name to a section label the
+    user typed in.
     """
-    file_overrides = file_overrides or {}
+    section_overrides = section_overrides or {}
     planned: list[PlannedFile] = []
     for pkg in packages:
         pkg_name = sanitize_filename(pkg.name) or "Unknown Build"
-        for index, b in enumerate(pkg.files, start=1):
-            section = sanitize_filename(b.section) or "Build"
-            label = f"{index:02d} {section}" if number_sections else section
-            target = sanitize_filename(f"{pkg_name} - {label}")
-            override = file_overrides.get(b.path.name)
-            if override:
-                target = sanitize_filename(override.removesuffix(BUILD_EXT)) or target
+        width = max(2, len(str(len(pkg.files))))
+        for number, b in enumerate(pkg.files, start=1):
+            section = sanitize_filename(section_overrides.get(b.path.name) or b.section) or "Build"
+            display = sanitize_filename(f"{pkg_name} - {number:0{width}d} {section}")
+            planned.append(PlannedFile(b, pkg, number, section, display, "update", ""))
 
-            if target == b.stem:
-                action, reason = "keep", "already named"
-            elif override:
-                action, reason = "rename", "your name"
-            elif not rename_organised and b.stem.lower().startswith(f"{pkg_name} - ".lower()):
-                action, reason = "keep", "already organised"
-            else:
-                action, reason = "rename", ""
-            planned.append(PlannedFile(b, pkg, target + BUILD_EXT, action, reason))
-
-    # Files that stay put keep their names; renamed files must not collide with
-    # them or with each other. (Windows file names ignore case.)
-    taken = {p.build.path.name.lower() for p in planned if p.action == "keep"}
+    # Names must not collide with each other. (Windows file names ignore case.)
+    taken: set[str] = set()
     for p in planned:
-        if p.action != "rename":
-            continue
-        stem = p.new_name[: -len(BUILD_EXT)]
         n = 1
-        while (_with_counter(stem, n) + BUILD_EXT).lower() in taken:
+        while (_with_counter(p.display_name, n) + BUILD_EXT).lower() in taken:
             n += 1
-        p.new_name = _with_counter(stem, n) + BUILD_EXT
+        p.display_name = _with_counter(p.display_name, n)
         taken.add(p.new_name.lower())
-        if n > 1:
-            p.reason = (p.reason + "; " if p.reason else "") + "name was taken"
+
+    for p in planned:
+        file_changes = p.build.stem != p.display_name
+        name_changes = p.build.raw_name != p.display_name
+        if file_changes and name_changes:
+            p.changes = "file + in-game name"
+        elif file_changes:
+            p.changes = "file name only"
+        elif name_changes:
+            p.changes = "in-game name only"
+        else:
+            p.action, p.changes = "keep", "nothing (done)"
     return planned
 
 
@@ -341,11 +368,23 @@ def _free_path(path: Path) -> Path:
     return candidate
 
 
+def _write_renamed(archived: Path, target: Path, display_name: str) -> None:
+    with open(archived, encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    data["name"] = display_name
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    with open(target, "x", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    # Keep the original timestamps: they record the guide's order.
+    st = archived.stat()
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
 def apply_renames(folder: Path, planned: list[PlannedFile]) -> ApplyResult:
-    """Move each original into "Old Files" and write it back under its new name."""
+    """Move each changed original into "Old Files" and write it back renamed."""
     folder = Path(folder)
     old_dir = folder / OLD_FILES_DIR
-    todo = [p for p in planned if p.action == "rename"]
+    todo = [p for p in planned if p.action == "update"]
     result = ApplyResult(renamed=[], errors=[], old_files_dir=old_dir)
     if not todo:
         return result
@@ -362,11 +401,11 @@ def apply_renames(folder: Path, planned: list[PlannedFile]) -> ApplyResult:
             result.errors.append(f"{p.build.path.name}: could not move to {OLD_FILES_DIR}: {exc}")
 
     for p, archived in moved:
+        target = _free_path(folder / p.new_name)
         try:
-            target = _free_path(folder / p.new_name)
-            shutil.copy2(str(archived), str(target))
+            _write_renamed(archived, target, p.display_name)
             result.renamed.append((p.build.path.name, target.name))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             result.errors.append(
                 f"{p.build.path.name}: moved to {OLD_FILES_DIR} but could not write {p.new_name}: {exc}"
             )

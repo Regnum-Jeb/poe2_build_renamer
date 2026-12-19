@@ -1,11 +1,14 @@
-# poe_2_build_file_renamer
-Renames build files to more-easily manage multiple different build sets, starting their names with the package, followed by the act.
+# poe2_build_renamer
+An installable exe that renames PoE 2 build files, including their internal names. The desired result is they sort better when searching through multiple different sets of build files in PoE 2.
 
 ```
-Act 1 {1} - [1.0] Ky's Poison Blade Vort.build   ->   Ky's Poison Blade Vortex - Act 1.build
-Acts 1-3 - [0.5.5] Woolie's WOLFMAN (Lea.build   ->   Woolie's WOLFMAN - Acts 1-3.build
-Late Atlas - [1.0] Ancestral Shadow Bell.build   ->   Ancestral Shadow Bells - Late Atlas.build
+Shown in game before                        Shown in game after (and the new file name)
+Act 1 {1} - [1.0] Ky's Poison Blade Vort    Ky's Poison Blade Vortex - 01 Act 1
+Acts 1-3 - [0.5.5] Woolie's WOLFMAN (Lea    Woolie's WOLFMAN - 01 Acts 1-3
+Campaign Start - [1.0] Ancestral Shadow     Ancestral Shadow Bells - 01 Campaign Start
 ```
+
+The game's Build Planner lists builds by the `name` stored inside each `.build` file, not by the file name. PoE2 Build Renamer sets both to `<package> - <NN> <section>`. Each package's sections then appear together in the game, in order.
 
 ## Installing
 
@@ -18,25 +21,27 @@ This copies the program to `Documents\PoE2 Build Renamer\` and adds a Start menu
 ## Using it
 
 1. Launch **PoE2 Build Renamer** from Windows Search. It opens on `Documents\My Games\Path of Exile 2\BuildPlanner`; use **Browse…** to pick another folder.
-2. Check the preview. Double-click a **package name** to change it for every file in that package, or a **new name** to change one file.
-3. Click **Rename**. Each file gets its new name, and its original is moved into an **Old Files** folder in the same directory. `Old Files\rename log.txt` lists every change.
+2. Check the preview. It lists the files in the order the game will show them.
+   - Double-click a **package name** to change it for every file in that package.
+   - Double-click a **new name** to change that file's section label.
+   - Select a file and use **Move up** / **Move down** (or Alt+↑ / Alt+↓) to change its place in the package.
+3. Click **Update**. Each file gets its new name, both as a file and inside the game. The original is moved into an **Old Files** folder in the same directory. `Old Files\rename log.txt` lists every change.
 
-Options:
+Run it again after downloading more builds. Files it has already done are left alone and keep their numbers. New sections of a package it already knows are added after the existing ones.
 
-- **Number sections in progression order** gives names like `Woolie's WOLFMAN - 01 Acts 1-3`, so sections sort in order rather than alphabetically. The order comes from each section's passive point count, so check it.
-- **Also rename files that already start with their package name** renames files you have already named by hand. It's off by default, so those files are left alone.
+## How names and order are worked out
 
-## How names are worked out
-
-A `.build` file is JSON. Its `name` field reads `<section> - [<version>] <package title>`, but the export cuts it off at 40 characters, so the package title is usually incomplete. Every section of a package shares the same `link` (the build guide URL), so the tool:
+A downloaded `.build` file is JSON. Its `name` reads `<section> - [<version>] <package title>`, cut off at 40 characters, so the package title is usually incomplete. Every section of a package shares the same `link` (the build guide URL), so the tool:
 
 1. groups files by `link`;
-2. reuses a package name you already chose, if some files are already named `<package> - <section>`;
+2. reuses a package name it already wrote into the files, or one you gave the file names yourself;
 3. otherwise takes the longest piece of the title from the group. A last word that may have been cut off is completed from the guide URL when it matches a word there (`Bell` → `Bells`); otherwise it's dropped (`WOLFMAN (Lea` → `WOLFMAN`).
 
-The full title isn't stored anywhere in the file, so some guesses need a fix (e.g. `The Roaming Sandstorm, No`). Rename the package once in the window. Later runs reuse that name for new downloads from the same guide.
+The full title isn't stored anywhere in the file, so some guesses need a fix (e.g. `The Roaming Sandstorm, No`). Rename the package once in the window, and later runs keep that name.
 
-Files the tool can't read are listed in red and left untouched. Subfolders, including `Old Files`, are ignored.
+**Order:** a guide's files are saved one after another, in the guide's order, when it's downloaded. So sections are numbered by their saved time. The tool keeps those timestamps when it rewrites a file. Once a file is numbered, its number is kept on later runs.
+
+Only the `name` inside each file changes; everything else in the file is left exactly as it was. Files the tool can't read are listed in red and left untouched. Subfolders, including `Old Files`, are ignored.
 
 ## Building the .exe
 
